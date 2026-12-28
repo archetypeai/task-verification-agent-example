@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run the Task Verification Agent on one assembly video, end to end.
 
-Stdlib only apart from tva_api.py and tva_project.py next to it: no pip install,
-no virtualenv, no GPU.
+Needs the archetypeai client (`pip install -r requirements.txt`, in a virtual
+environment), and tva_api.py and tva_project.py next to it; no GPU.
 
     ATAI_API_KEY=<API key>
     ATAI_API_ENDPOINT=https://platform.u1.archetypeai.app/api

@@ -164,11 +164,9 @@ def collect(out_dir: str, setting: str | None = None) -> None:
         if os.path.exists(out_path):
             skipped += 1
             continue
-        code, ses = api.request("GET", api.sessions_url(sid), allow_status=True)
-        if code == 404:
+        ses = api.alive(api.agents().sessions.get, sid)
+        if ses is None:
             continue                                 # deleted by cleanup.py
-        if code != 200:
-            sys.exit(f"GET {api.sessions_url(sid)} failed ({code}): {ses}")
         status = ses.get("status")
         if status not in api.TERMINAL:
             pending += 1
@@ -206,8 +204,8 @@ def cancel_all() -> None:
     """Cancel every recorded session still going. The escape hatch for --submit-all."""
     live = 0
     for sid in project.sessions():
-        code, ses = api.request("GET", api.sessions_url(sid), allow_status=True)
-        if code == 200 and ses.get("status") not in api.TERMINAL:
+        ses = api.alive(api.agents().sessions.get, sid)
+        if ses and ses.get("status") not in api.TERMINAL:
             api.cancel_session(sid)
             live += 1
             print(f"cancelled {sid} ({ses.get('status')})")

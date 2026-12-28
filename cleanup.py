@@ -27,13 +27,11 @@ import sys
 import tva_api as api
 import tva_project as project
 
-URLS = {"sessions": api.sessions_url, "deployments": api.deployments_url,
-        "packages": api.packages_url}
+KINDS = ("sessions", "deployments", "packages")
 
 
-def listing(kind: str, **query) -> list[str]:
-    q = "&".join(f"{k}={v}" for k, v in query.items())
-    return [r["id"] for r in api.list_all(f"{URLS[kind]()}?{q}")]
+def listing(kind: str, **filters) -> list[str]:
+    return [r["id"] for r in api.list_all(getattr(api.agents(), kind).list, **filters)]
 
 
 def main() -> int:
@@ -48,8 +46,7 @@ def main() -> int:
         pkg = rec.get("package")
         if not pkg:
             continue
-        code, _ = api.request("GET", api.packages_url(pkg), allow_status=True)
-        if code == 404:
+        if not api.alive(api.agents().packages.get, pkg):
             continue
         deployments = listing("deployments", package_id=pkg)
         targets += [(key, "sessions", s) for d in deployments for s in listing("sessions", deployment_id=d)]
@@ -59,7 +56,7 @@ def main() -> int:
     for key in state["settings"]:
         mine = [t for t in targets if t[0] == key]
         if mine:
-            print(f"{key}: " + ", ".join(f"{sum(t[1] == kind for t in mine)} {kind}" for kind in URLS)
+            print(f"{key}: " + ", ".join(f"{sum(t[1] == kind for t in mine)} {kind}" for kind in KINDS)
                   + " to delete")
     if not targets:
         print("nothing recorded is still on the platform")
@@ -73,20 +70,12 @@ def main() -> int:
 
     stuck, gone = [], set()
     for key, kind, obj in targets:
-        code, info = api.request("GET", URLS[kind](obj), allow_status=True)
-        if code == 404:
-            gone.add(obj)
-            continue
-        if kind == "sessions" and info.get("status") not in api.TERMINAL:
-            api.request("POST", f"{URLS[kind](obj)}/cancel", body={}, allow_status=True, idempotent=True)
-        if kind == "deployments" and info.get("status") not in ("stopped", "failed"):
-            api.request("POST", f"{URLS[kind](obj)}/stop", body={}, allow_status=True, idempotent=True)
-        code, body = api.request("DELETE", URLS[kind](obj), raw=True, allow_status=True)
-        if 200 <= code < 300 or code == 404:
+        why = api.end(kind, obj)                   # cancel or stop first, then delete
+        if why is None:
             gone.add(obj)
         else:
             # keep going: one object that will not delete must not strand the rest
-            stuck.append((kind, obj, f"{code}: {str(body)[:200]}"))
+            stuck.append((kind, obj, why))
 
     with project.locked():
         state = project.load_state()

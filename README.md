@@ -20,33 +20,47 @@ fit. You write the SOP, set three values, and run it on a video.
 
 ## Verified on production
 
-Run against `https://platform.u1.archetypeai.app/api`, all 12 clips, the same SOP and
-values:
+Run against `https://platform.u1.archetypeai.app/api` on the official python client, all
+12 clips, the same SOP and values. Both columns are the runs of 2026-12-09. Batch was run
+again on 2026-12-28 and returned the same verdict on every step; serving was not, because
+no deployment could get a GPU that morning:
 
 | | Batch (`sweep.py`) | Serving (`sweep_serve.py`) |
 |---|---|---|
-| steps judged correctly | **28 / 36** | **28 / 36** |
-| skipped wrench (step 3) caught | **3 of 3** | **3 of 3** |
-| skipped o-ring (step 1) caught | **1 of 6** | **0 of 6** |
-| correct steps rejected | 3 of 27 | 2 of 27 |
-| time | ~10 min per clip (9.7 min on 2026-11-12); 51 min for all 12, two running at once | 710 s for the deployment to start, then ~3 s per clip; 752 s in all |
+| steps judged correctly | **27 / 36** | **28 / 36** |
+| skipped wrench (step 3) caught | **4 of 4** | **4 of 4** |
+| skipped o-ring (step 1) caught | **0 of 6** | **1 of 6** |
+| correct steps rejected | 3 of 26 | 3 of 26 |
+| time | ~10 min per clip; 69 min for all 12 submitted at once | 813 s for the deployment to start, then ~3 s per clip; 850 s in all |
 | outputs | [`reference/batch/`](reference/batch) | [`reference/serving/`](reference/serving) |
 
-The batch outputs are from 2026-10-26; rerun on 2026-11-12 on the new lifecycle, the
-same clip returned the same verdicts. The serving outputs are from 2026-11-12. Batch
-and serving agree on 34 of the 36 steps.
+`reference/batch/` holds the 2026-12-28 outputs. **`reference/serving/` still holds those
+of 2026-11-12**, so its verdicts differ from the serving column on 3 clips.
+
+Batch and serving agree on 33 of the 36 steps. On 2026-12-09, the code this replaced
+(plain HTTP, standard library only) asked the same serving session about all 12 clips
+and got answers identical to the client's, and a copy of `tva` made that day returned
+the same answers as one made on 2026-11-12.
+
+**`tva` was republished on 2026-12-02**, and its answers moved. Against the outputs
+committed before (batch 2026-10-26, serving 2026-11-12), 3 of 12 clips changed verdicts
+in each mode. Batch: 28/36 before, 27/36 now; the one o-ring skip it caught
+(`1_fail_2_pass_3_pass_A`) now passes. Serving: 28/36 both times; it now catches that
+o-ring skip on `1_fail_2_pass_3_fail_A` and rejects one more correct step. Reasons and
+frame ranges moved slightly on clips whose verdicts did not. A copy does not freeze its
+answers: rerun before trusting a number here.
 
 Every clip, every step. ✗ marks a wrong verdict; where batch and serving differ, the
 cell shows `batch / serving`:
 
 | Clip | Step 1 (o-ring) | Step 2 (thread) | Step 3 (wrench) | TVA step 1 | TVA step 2 | TVA step 3 |
 |---|---|---|---|---|---|---|
-| `1_fail_2_pass_3_fail_A` | **skipped** | done | **skipped** | PASSED ✗ | PASSED | MISSING |
-| `1_fail_2_pass_3_pass_A` | **skipped** | done | done | MISSING / PASSED ✗ | PASSED | PASSED |
+| `1_fail_2_pass_3_fail_A` | **skipped** | done | **skipped** | PASSED ✗ / MISSING | PASSED | MISSING |
+| `1_fail_2_pass_3_pass_A` | **skipped** | done | done | PASSED ✗ | PASSED | PASSED |
 | `1_fail_2_pass_3_pass_B` | **skipped** | done | done | PASSED ✗ | PASSED | PASSED |
 | `1_fail_2_pass_3_pass_C` | **skipped** | done | done | PASSED ✗ | PASSED | PASSED |
-| `1_fail_2_pass_3_pass_E` | **skipped** | done | done | PASSED ✗ | PASSED | MISSING ✗ / PASSED |
-| `1_fail_2_pass_3_pass_F` | **skipped** | done | done | PASSED ✗ | PASSED | FAILED ✗ / MISSING ✗ |
+| `1_fail_2_pass_3_pass_E` | **skipped** | done | done | PASSED ✗ | PASSED | FAILED ✗ / MISSING ✗ |
+| `1_fail_2_pass_3_pass_F` | **skipped** | done | done | PASSED ✗ | PASSED | MISSING ✗ / FAILED ✗ |
 | `1_pass_2_pass_3_fail_A` | done | done | **skipped** | PASSED | PASSED | MISSING |
 | `1_pass_2_pass_3_fail_B` | done | done | **skipped** | PASSED | PASSED | MISSING |
 | `1_pass_2_pass_3_fail_C` | done | done | **skipped** | PASSED | PASSED | MISSING |
@@ -73,13 +87,21 @@ python3 evaluate.py reference/serving/*.json
 
 ## Quick start
 
-You need Python 3.10+ (every script is standard library only) and an API key. The 12
-clips are in the repo (`data/clips/`, 80 MB), so there is nothing to download.
+You need Python 3.10+ and an API key. The scripts call the platform through the
+official [Archetype AI python client](https://github.com/archetypeai/python-client),
+which tags every call `agent_skills`. The 12 clips are in the repo (`data/clips/`,
+80 MB), so there is nothing to download.
 
 ```sh
+python3 -m venv .venv          # once
+source .venv/bin/activate      # in every new terminal
+pip install -r requirements.txt
 cp .env.example .env           # set ATAI_API_KEY; the endpoint is already set
 python3 run_tva_example.py
 ```
+
+Install into a virtual environment: Homebrew's and Debian's Python refuse a
+system-wide `pip install` (`externally-managed-environment`).
 
 It uploads the default clip and the SOP, makes the agent (a copy of `tva` with the
 values set, its package and a batch deployment), opens a session, prints the
@@ -151,7 +173,7 @@ hardest clips.
 | `size` | 224 | Each frame is resized to `size × size`. A larger size uses more of the context per frame; 448 (with 32 frames to fit) returned no verdicts. |
 | `max_new_tokens` | 5760 | The model reasons before it answers, out of the same budget, and its failure mode is **repetition**: given more room it repeats itself, and can run out mid-reasoning with nothing to show. On a clip with two skipped steps, 8192 returned no verdicts where 5760 returned correct ones. The blueprint default is 8192. |
 
-A package, a deployment and a batch session take no values, so they go on the copy.
+The values go on the copy, so every run of it uses the same ones.
 Before uploading, the script checks that `tva` actually uses each of them.
 
 ### The output
@@ -161,12 +183,15 @@ One JSON document per run:
 ```json
 {"id": "1_pass_2_pass_3_pass_A", "results": [
   {"step": 0, "status": "PASSED", "timestamp_start": 3.9, "timestamp_end": 10.0,
-   "frame_start": 117.0, "frame_end": 300.0,
+   "frame_start": 117.0, "frame_end": 300.0, "invalid": "false",
    "reason": "The video clearly shows the person picking up the blue cap and the O-ring, then carefully placing the O-ring into the groove of the blue cap."},
   …]}
 ```
 
 - `step` is 0-based; the SOP is 1-based. `evaluate.py` handles it.
+- `invalid` is a string, not a boolean: compare it with `"false"`, since `if row["invalid"]`
+  is true for every row. New between 2026-12-09 and 2026-12-28; all 36 batch rows of
+  2026-12-28 say `"false"`.
 - `MISSING` rows carry no timestamps: a step that never happened has no interval.
 - The model can repeat itself, so `len(results)` is not the step count: collapse by
   `step` (`evaluate.py` does).
@@ -182,7 +207,7 @@ Measured in this repo:
 | | Wait before the first answer |
 |---|---|
 | Batch, every clip | ~7–12 min: newton-fusion took ~5 min to download and 2–6 min to load, on each run |
-| Serving, every start | 710 s on 2026-11-12 and ~11 min on 2026-11-18, all of it while the deployment reports `deploying` (a GPU, then the download and load, with no progress reported); the session then opens and runs within seconds. The app's [start](app/README.md#starting-the-agent-takes-1020-minutes-mostly-downloading-model-weights) budgets 10–20 min |
+| Serving, every start | 710 s on 2026-11-12, ~11 min on 2026-11-18 and 813 s on 2026-12-09, all of it while the deployment reports `deploying` (a GPU, then the download and load, with no progress reported); the session then opens and runs within seconds. The app's [start](app/README.md#starting-the-agent-takes-1020-minutes-mostly-downloading-model-weights) budgets 10–20 min |
 
 Once loaded, a serving session answers in seconds (~3 s per 30 s clip, ~5 s per 20 s
 chunk). So batch costs the download per clip, and serving costs it once per start. Keep a
@@ -276,7 +301,7 @@ endpoint: to run against another, move it aside.
 | `sop/oring-numbered.txt` | The SOP. `sop/paired/` holds a copy per clip, for `--pair-sop`. |
 | `data/clips/` | The 12 recordings, made by Archetype AI for this example. |
 | `reference/` | The verified batch and serving outputs. |
-| `app/` | The web app: SvelteKit UI with the Archetype AI Design System, and `server/server.py`, the stdlib Python server over `tva_api`. See [`app/README.md`](app/README.md). |
+| `app/` | The web app: SvelteKit UI with the Archetype AI Design System, and `server/server.py`, the Python server over `tva_api`. See [`app/README.md`](app/README.md). |
 | `examples/gel-electrophoresis/` | A 9-minute video to try Long video mode on: its SOP, a download script, approximate step times and what the runs returned. The video is not committed. |
 | `LICENSE` | Apache License 2.0, for the code and the recordings. |
 

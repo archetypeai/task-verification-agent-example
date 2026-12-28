@@ -12,8 +12,8 @@ The API key and endpoint come from app/.env, else the repo's .env (read as a
 pair), and can be overridden from the UI. With no key in either, enter it in the
 UI; the endpoint then defaults to DEFAULT_ENDPOINT.
 
-Stdlib only, like the rest of the repo. It reuses tva_api, tva_project and
-sweep_serve from the repo root, with its own state in app/state/ and its own
+Standard library plus the repo's requirements (the archetypeai client). It reuses
+tva_api, tva_project and sweep_serve from the repo root, with its own state in app/state/ and its own
 project, so it never touches the CLI scripts' state/.
 """
 from __future__ import annotations
@@ -138,9 +138,7 @@ def adopt_legacy_state() -> None:
         return
     if not pid:
         return
-    status, _ = api.request("GET", f"{api.api_base()}/projects/{pid}", allow_status=True,
-                            retries=0, timeout=20)
-    if status == 200:
+    if quietly(api.client(check=False).projects.get, pid) not in (None, 404):
         os.rename(legacy, project.STATE_DIR)
         AGENT.note(f"adopted the saved state for project {pid} (made with this key's organization)")
 
@@ -155,9 +153,7 @@ def drop_stale_state() -> None:
     pid = json.load(open(project.STATE)).get("project")
     if not pid:
         return
-    status, _ = api.request("GET", f"{api.api_base()}/projects/{pid}", allow_status=True,
-                            retries=1, timeout=20)
-    if status == 404:
+    if quietly(api.client(check=False).projects.get, pid) == 404:
         aside = f"{project.STATE}.stale-{time.strftime('%Y%m%dT%H%M%S')}"
         os.rename(project.STATE, aside)
         AGENT.note(f"project {pid} is not visible to this key; set its saved state aside "
@@ -177,13 +173,12 @@ def stop_orphaned_deployments() -> None:
         dpl = rec.get("serving")
         if not dpl:
             continue
-        status, obj = api.request("GET", api.deployments_url(dpl), allow_status=True,
-                                  retries=0, timeout=20)
-        if status == 200 and obj.get("status") not in ("stopped", "failed"):
+        obj = quietly(api.client(check=False).agents.deployments.get, dpl)
+        if isinstance(obj, dict) and obj.get("status") not in ("stopped", "failed"):
             AGENT.note(f"stopping {dpl}: a serving deployment left up by an earlier run "
                        f"({obj.get('status')}), holding a GPU with no session of this app", "warn")
             api.end_deployment(dpl)
-        if status in (200, 404):
+        if isinstance(obj, dict) or obj == 404:
             project.forget(setting, "serving")
 
 
@@ -221,9 +216,21 @@ def mask(key: str) -> str:
     return f"{key[:4]}…{key[-4:]}" if len(key) > 12 else "set"
 
 
+def quietly(get, obj_id: str):
+    """get(obj_id): the object, the HTTP status the platform refused it with, or None
+    when there was no answer."""
+    try:
+        return get(obj_id)
+    except api.ERRORS as e:
+        return api.status_code(e)
+
+
 def check_key() -> tuple[bool, str]:
-    status, body = api.request("GET", f"{api.agents_base()}/blueprints/tva", allow_status=True,
-                               retries=1, timeout=20)
+    try:
+        body = quietly(api.client(check=False).agents.blueprints.get, "tva")
+    except SystemExit as e:                    # no key, or no endpoint
+        return False, str(e.code)
+    status = 200 if isinstance(body, dict) else body
     if status == 200:
         return True, "connected; the tva blueprint is visible"
     if status in (401, 403):
@@ -274,11 +281,7 @@ class Agent:
     def poll_events(self) -> None:
         if not self.session:
             return
-        status, body = api.request("GET", f"{api.sessions_url(self.session)}/events?limit=100",
-                                   allow_status=True, retries=0, timeout=20)
-        if status != 200 or not isinstance(body, dict):
-            return
-        for row in reversed(body.get("data") or []):
+        for row in reversed(api.events(self.session)):
             key = (row.get("created_at"), row.get("message"))
             if key not in self._seen:
                 self._seen.add(key)
@@ -326,7 +329,7 @@ class Agent:
             while True:
                 if not current():
                     return  # stopped while loading
-                ses = call(api.request, "GET", api.sessions_url(self.session))
+                ses = call(lambda: api.client(check=False).agents.sessions.get(self.session))
                 self.poll_events()
                 if ses["status"] != seen:
                     seen = ses["status"]
@@ -362,8 +365,8 @@ class Agent:
                                 reverse=True):
             if info.get("kind") != "serving":
                 continue
-            status, ses = api.request("GET", api.sessions_url(sid), allow_status=True, retries=0)
-            if status == 200 and ses.get("status") == "running":
+            ses = quietly(api.client(check=False).agents.sessions.get, sid)
+            if isinstance(ses, dict) and ses.get("status") == "running":
                 with self.lock:
                     self.session, self.setting = sid, info.get("setting")
                     self.deployment = ses.get("deployment_id")
@@ -423,35 +426,47 @@ api.deployment_ready = _placing
 HEARTBEAT_S = 60
 
 
-def _logged_wait_for(url: str, status: str, waiting: str, timeout_s: int, every_s: int = 5,
-                     exit: bool = True) -> dict:
+def _logged_wait_for(get, obj_id: str, status: str, waiting: str, timeout_s: int,
+                     every_s: int = 5, exit: bool = True) -> dict:
     """tva_api._wait_for, writing to the activity log while it waits.
 
     Package builds and GPU placement each take minutes and report nothing, so this
     notes what is being waited on, every status change, and the platform's status
     once a minute. Same arguments, results and errors as the original."""
-    what = url.rstrip("/").split("/")[-2].rstrip("s")       # package / deployment / session
-    obj = api.request("GET", url)
+    what = {"pkg": "package", "dpl": "deployment", "ses": "session"}.get(obj_id[:3], "object")
+
+    def fetch() -> dict | None:
+        try:
+            return get(obj_id)
+        except api.ERRORS as e:
+            if not api.transient(e):
+                raise
+            AGENT.note(f"{what} {obj_id}: {str(e)[:200]}; polling again", "warn")
+            return None
+
     t0 = last_beat = time.time()
-    seen = obj["status"]
+    obj = fetch()
+    seen = obj["status"] if obj else None
     if seen == waiting:
-        AGENT.note(f"{what} {obj['id']}: {seen}; waiting for it to be {status}")
-    while obj["status"] == waiting:
+        AGENT.note(f"{what} {obj_id}: {seen}; waiting for it to be {status}")
+    while obj is None or obj["status"] == waiting:
         if time.time() - t0 > timeout_s:
-            if not exit:
+            if not exit and obj:
                 return obj
-            sys.exit(f"{obj['id']} still {waiting} after {timeout_s} s")
+            sys.exit(f"{obj_id} still {waiting} after {timeout_s} s")
         time.sleep(every_s)
-        obj = api.request("GET", url)
+        obj = fetch()
+        if obj is None:
+            continue
         if obj["status"] != seen:
             seen = obj["status"]
-            AGENT.note(f"{what} {obj['id']}: {seen} after {fmt_elapsed(time.time() - t0)}")
+            AGENT.note(f"{what} {obj_id}: {seen} after {fmt_elapsed(time.time() - t0)}")
         elif time.time() - last_beat >= HEARTBEAT_S:
             last_beat = time.time()
-            AGENT.note(f"{what} {obj['id']}: still {seen} ({fmt_elapsed(time.time() - t0)}); "
+            AGENT.note(f"{what} {obj_id}: still {seen} ({fmt_elapsed(time.time() - t0)}); "
                        f"the platform reports no progress while it waits")
     if obj["status"] != status and exit:
-        sys.exit(f"{obj['id']} is {obj['status']}, not {status}: {obj.get('error')}")
+        sys.exit(f"{obj_id} is {obj['status']}, not {status}: {obj.get('error')}")
     return obj
 
 
@@ -863,9 +878,8 @@ def idle_watch() -> None:
             warned = True
         if any(j.status == "running" for j in JOBS.values()):
             continue
-        status, ses = api.request("GET", api.sessions_url(s["session"]), allow_status=True,
-                                  retries=0, timeout=20)
-        if status == 200 and ses.get("status") in api.TERMINAL:
+        ses = quietly(api.client(check=False).agents.sessions.get, s["session"])
+        if isinstance(ses, dict) and ses.get("status") in api.TERMINAL:
             AGENT.note(f"session {s['session']} is {ses['status']} "
                        f"({ses.get('error') or 'idle timeout?'}); stopping its deployment", "warn")
             AGENT.stop()

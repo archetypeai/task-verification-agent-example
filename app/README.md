@@ -2,7 +2,8 @@
 
 A local web UI for TVA in serving: load any video, give it an SOP, get a verdict per step.
 Built with the [Archetype AI Design System](https://github.com/archetypeai/agent-skills/tree/main/skills/atai-design-system)
-(SvelteKit + Tailwind v4); the API is `server/server.py`, stdlib Python over the repo's `tva_api`.
+(SvelteKit + Tailwind v4); the API is `server/server.py`, Python over the repo's `tva_api` (install the repo's
+`requirements.txt` first, see the [Quick start](../README.md#quick-start)).
 
 ```sh
 npm install

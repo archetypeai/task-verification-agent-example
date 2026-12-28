@@ -13,9 +13,9 @@ sweep for serving — are opened by the caller and recorded here with
 record_session() BEFORE anything waits on them, so cleanup.py and
 `sweep.py --collect` find a session whose client died.
 
-WHY A COPY PER SETTING. A package, a deployment and a batch session carry no values (a batch session refuses them with a 422). The one place
-left to set them is the blueprint, and a copy into a project takes
-`overrides.values`. So each setting is its own copy, named after its values, and
+WHY A COPY PER SETTING. A copy into a project takes `overrides.values`, and every
+run of that copy uses them; a session can set its own, but then nothing but the
+session records them. So each setting is its own copy, named after its values, and
 it is reused by every later run at that setting, from any script. A plain copy
 with no overrides would run at the blueprint's own defaults, which include
 max_new_tokens 8192 — the budget this example measured looping
@@ -90,20 +90,16 @@ def setting_key(values: dict, source: str = "tva") -> str:
 
 
 def _project(state: dict) -> str:
+    projects = api.client().projects
+    if "project" in state and not api.alive(projects.get, state["project"]):
+        log(f"project {state.pop('project')} is gone: finding or making another")
     if "project" not in state:
-        found = [p for p in api.list_all(f"{api.api_base()}/projects")
-                 if p["name"] == PROJECT]
-        state["project"] = found[0]["id"] if found else api.request(
-            "POST", f"{api.api_base()}/projects",
-            body={"name": PROJECT, "description": "Task Verification on the o-ring cap assembly"})["id"]
+        found = [p for p in api.list_all(projects.list) if p["name"] == PROJECT]
+        state["project"] = found[0]["id"] if found else projects.create(
+            PROJECT, description="Task Verification on the o-ring cap assembly")["id"]
         save_state(state)
         log(f"project {state['project']} ({PROJECT})")
     return state["project"]
-
-
-def _alive(url: str) -> dict | None:
-    status, obj = api.request("GET", url, allow_status=True)
-    return obj if status == 200 and isinstance(obj, dict) else None
 
 
 def agent(values: dict, kind: str, source: str = "tva") -> dict:
@@ -112,17 +108,16 @@ def agent(values: dict, kind: str, source: str = "tva") -> dict:
     Reuses whatever state/lifecycle.json holds that still answers, and rebuilds
     only what is gone: a package deleted by cleanup.py, a deployment stopped."""
     key = setting_key(values, source)
+    A = api.agents()
     with locked():
         state = load_state()
         project = _project(state)
         rec = state["settings"].setdefault(key, {"source": source, "values": values})
 
-        if not rec.get("blueprint") or not _alive(f"{api.agents_base()}/blueprints/{rec['blueprint']}"):
-            found = [b for b in api.request(
-                "GET", f"{api.agents_base()}/blueprints?project_id={project}&key={key}")["data"]
-                if b.get("blueprint_key") == key]
+        if not rec.get("blueprint") or not api.alive(A.blueprints.get, rec["blueprint"]):
+            found = api.find_copy(project, key)
             if found:
-                rec["blueprint"] = found[0]["id"]
+                rec["blueprint"] = found["id"]
                 log(f"reusing {key} ({rec['blueprint']})")
             else:
                 bp = api.copy_blueprint(source, project, key, values, name=f"TVA {key}")
@@ -131,11 +126,11 @@ def agent(values: dict, kind: str, source: str = "tva") -> dict:
             rec.pop("package", None)
             save_state(state)
 
-        if rec.get("package") and not _alive(api.packages_url(rec["package"])):
+        if rec.get("package") and not api.alive(A.packages.get, rec["package"]):
             rec.pop("package")                     # deleted by cleanup.py
         api.ready_package(rec, rec["blueprint"], f"TVA {key}", lambda: save_state(state), log)
 
-        dpl = _alive(api.deployments_url(rec[kind])) if rec.get(kind) else None
+        dpl = api.alive(A.deployments.get, rec[kind]) if rec.get(kind) else None
         if not dpl or dpl["status"] not in ("ready", "deploying"):
             dpl = api.deploy(rec["package"], kind)
             rec[kind] = dpl["id"]
