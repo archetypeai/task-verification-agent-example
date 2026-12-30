@@ -59,7 +59,7 @@ BLUEPRINT_DEFAULT = "tva"
 # The SOP lives in a text file, one step per line: the line breaks are the step
 # boundaries. "Step N:" prefixes tie each verdict to a numbered step for the model;
 # the parser's own `step` field is positional and 0-based regardless (STEP_BASE).
-# Named colours ("the blue cap") disambiguate parts on a 224x224 frame.
+# Named colours ("the blue cap") disambiguate parts on a small, resized frame.
 DEFAULT_SOP_PATH = "sop/oring-numbered.txt"
 
 def load_sop(path: str = DEFAULT_SOP_PATH) -> list[str]:
@@ -290,14 +290,12 @@ def main() -> None:
                          "frame every 1.9 s. 64 is also the reader and "
                          "preprocessor batch size, so they land in one batch. "
                          "(default: 64)")
-    ap.add_argument("--size", type=int, default=224,
-                    help="each frame is resized to size x size (blueprint default "
-                         "224). Raising it recovers spatial detail — a ~10 mm "
-                         "o-ring is a handful of pixels at 224 — but visual tokens "
-                         "grow as (size/32)^2 PER temporal step and share the 8192 "
-                         "context, so more size forces fewer frames. Source "
-                         "resolution (null) is unreachable: 1080p costs ~3600 "
-                         "tokens per step.")
+    ap.add_argument("--size", type=int, default=448,
+                    help="each frame is resized to size x size (default: 448; the "
+                         "blueprint's own default is 224). At 224 a ~10 mm o-ring is "
+                         "a handful of pixels and TVA missed it skipped on 6 of 6 "
+                         "clips; at 448 it caught 5 of 6. Visual tokens grow as "
+                         "(size/32)^2 per temporal step.")
     ap.add_argument("--max-new-tokens", type=int, default=None,
                     help="output budget. The prompt (video frames + SOP) and the "
                          "generated tokens SHARE the context window, so this is "

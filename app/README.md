@@ -108,7 +108,8 @@ Every result is saved in `app/runs/`; **Saved runs** reopens one (also as `?run=
 Only chunks that passed or failed a step count. A step that every chunk reported as
 missing stays missing. Each step shows its per-chunk tally (e.g. `MISSING×5 PASSED×1`).
 A chunk that got no answer is left out and named. The repo found chunking exploratory: on
-its 30 s clips it didn't fix the o-ring blind spot.
+its 30 s clips, at 224, it didn't make TVA catch the skipped o-ring. The app now defaults to
+size 448, which did in batch; serving at 448 is not yet measured.
 
 The app keeps its own project (`TVA App`) and state in `app/state/`, apart from the CLI scripts.
 The brand fonts are not installed: the UI renders in system fallbacks until the licensed

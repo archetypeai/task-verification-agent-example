@@ -50,7 +50,7 @@
 
 	// --- agent ---
 	let agent = $state<tva.Agent | null>(null);
-	let values = $state<tva.AgentValues>({ max_frames: 64, size: 224, max_new_tokens: 5760 });
+	let values = $state<tva.AgentValues>({ max_frames: 64, size: 448, max_new_tokens: 5760 });
 	let detailsOpen = $state(false);
 	const status = $derived(agent?.status ?? 'stopped');
 	const running = $derived(status === 'running');
@@ -459,8 +459,8 @@
 							</div>
 						</div>
 						<p class="text-sm text-muted-foreground">
-							Set before starting; each setting gets its own deployment. 64 / 224 / 5760 is the
-							setting this repo measured.
+							Set before starting; each setting gets its own deployment. 64 / 448 / 5760 is the
+							setting this repo measured best (in batch).
 							{#if agent?.setting}<span class="font-mono">
 									{agent.setting} · {agent.session}
 								</span>{/if}
@@ -535,7 +535,7 @@
 										<DropZone.Action>or click to choose</DropZone.Action>
 										<DropZone.Hint>
 											mp4, mov, m4v, webm or mkv. Re-encoded to fit the 2 MiB serving limit; the
-											model sees 64 frames at 224 px.
+											model sees 64 frames at 448 px by default.
 										</DropZone.Hint>
 									</DropZone.CaptionStack>
 								</div>

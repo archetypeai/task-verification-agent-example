@@ -5,7 +5,7 @@
     python3 cleanup.py --yes      # delete it
 
 It starts from the packages recorded in state/lifecycle.json, one per setting
-(tva-f64-s224-t5760 and so on). For each it lists the package's deployments and
+(tva-f64-s448-t5760 and so on). For each it lists the package's deployments and
 their sessions, so a session or deployment a script never got to record is found
 too. Sessions go first, then deployments, then the package: each holds the one
 after it. A session still going is cancelled and a deployment still up is
