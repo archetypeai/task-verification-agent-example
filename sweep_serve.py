@@ -181,11 +181,7 @@ def verdict_doc(answer: dict, stem: str) -> dict | None:
 
 def new_events(session_id: str, seen: set) -> None:
     """Print the session's events not seen yet. A session has no /logs."""
-    status, body = api.request("GET", f"{api.sessions_url(session_id)}/events?limit=100",
-                               allow_status=True)
-    if status != 200 or not isinstance(body, dict):
-        return
-    for row in reversed(body.get("data") or []):          # newest first
+    for row in reversed(api.events(session_id)):          # newest first
         key = (row.get("created_at"), row.get("message"))
         if key not in seen:
             seen.add(key)
@@ -211,7 +207,7 @@ class AgentGone(Exception):
     """The session no longer answers: cancelled, or closed after 30 idle minutes."""
 
 
-QUERY_TIMEOUT = 90      # the platform's budget is 58 s; past this the request is lost
+# The platform's budget per query is 58 s; the client gives up on an answer after 130 s.
 QUERY_RETRIES = 3
 
 
@@ -226,17 +222,18 @@ def ask(session: str, body: dict, deadline: float, seen: set) -> tuple[dict, flo
     while True:
         tries += 1
         t = time.time()
-        code, answer = api.request("POST", f"{api.sessions_url(session)}/query",
-                                   body=body, allow_status=True, retries=0, timeout=QUERY_TIMEOUT)
-        took = time.time() - t
-        if code == 200:
-            return answer, took, tries
+        try:
+            # The client itself sends a query again on a 429 or 503, never on a 504.
+            return api.agents().sessions.query(session, body), time.time() - t, tries
+        except api.ERRORS as e:
+            took, code, answer = time.time() - t, api.status_code(e), str(e)
+            retry = api.transient(e)
         new_events(session, seen)
-        log(f"    {code or 'no answer'} after {took:.0f} s: {str(answer)[:160]}")
+        log(f"    {code or 'no answer'} after {took:.0f} s: {answer[:160]}")
         if code == 409:
-            raise AgentGone(str(answer))
-        if not (code >= 500 or code == 0) or (tries > QUERY_RETRIES and time.time() > deadline):
-            raise RuntimeError(f"query failed ({code}): {str(answer)[:300]}")
+            raise AgentGone(answer)
+        if not retry or (tries > QUERY_RETRIES and time.time() > deadline):
+            raise RuntimeError(f"query failed ({code}): {answer[:300]}")
         time.sleep(15)
 
 
@@ -379,7 +376,7 @@ def main() -> None:
     t0 = time.time()
     if args.session:
         session = args.session
-        deployment = api.request("GET", api.sessions_url(session)).get("deployment_id")
+        deployment = api.agents().sessions.get(session).get("deployment_id")
     else:
         values = {"max_frames": args.max_frames, "max_new_tokens": args.max_new_tokens,
                   "size": args.size}

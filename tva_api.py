@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Minimal stdlib-only client for the Archetype AI Agent API, for TVA.
+"""The Agent API calls this example makes, on the official Archetype AI python client
+(https://github.com/archetypeai/python-client, `pip install -r requirements.txt`).
 
-Shared by run_tva_example.py, sweep.py, sweep_serve.py and cleanup.py. Auth and endpoint come from the environment, with a local .env
-loaded if present:
-
-    ATAI_API_KEY=<API key>
-    ATAI_API_ENDPOINT=https://platform.u1.archetypeai.app/api
+Shared by run_tva_example.py, sweep.py, sweep_serve.py, cleanup.py and the app's
+server. Auth and endpoint come from the environment, else from the nearest .env (this
+folder or one above it): ATAI_API_KEY, ATAI_API_ENDPOINT. A variable already set wins.
+Every call is tagged `agent_skills`.
 
 Adapted from the MGA example's mga_api.py. The differences are all consequences
 of one thing: **TVA takes a reference procedure at runtime and MGA does not.**
@@ -14,8 +14,8 @@ of one thing: **TVA takes a reference procedure at runtime and MGA does not.**
     as a SECOND source input alongside the video, because the tva blueprint wires
     `source.text -> prepare.in` (PrepareSOPNode). MGA's blueprint sets
     `text_extensions: []` and hardcodes its instruction, so it has no equivalent.
-  * `run()` takes two file ids rather than one, and the ORDER DOES NOT MATTER —
-    MultiModalSource routes by the `format` field, not by position.
+  * `open_session()` takes two file ids rather than one, and the ORDER DOES NOT
+    MATTER — MultiModalSource routes by the `format` field, not by position.
   * There is no fitted-artifact path, same as MGA: TVA V1 is zero-shot, and the
     blueprint pins newton-fusion:1.0 and whisper:large-v3 itself.
 
@@ -28,128 +28,173 @@ session is one run over one video and its SOP; a serving session answers
 from __future__ import annotations
 
 import datetime
-import http.client
 import json
-import mimetypes
 import os
+import re
 import sys
+import tempfile
 import time
-import urllib.error
-import urllib.request
 import uuid
+
+import requests
+from archetypeai import ApiError, ArchetypeAI
 
 # A session's terminal statuses.
 TERMINAL = {"completed", "failed", "cancelled"}
+# X-Atai-Client: the platform attributes these calls to the examples, not an unknown client.
+CLIENT = "agent_skills"
+# What a platform call can raise: the platform's refusal or no answer at all (ApiError, and
+# ApiConnectionError, a subclass), or, from clients before 26.12.7.0, a 5xx it gave up on
+# (ValueError) or the network itself.
+ERRORS = (ApiError, ValueError, requests.RequestException)
+_LOADED = False
+_CLIENTS: dict[tuple[str, str], ArchetypeAI] = {}
 
 
-def load_dotenv(path: str = ".env") -> None:
-    if not os.path.exists(path):
+def find_dotenv(start: str | None = None) -> str | None:
+    """The nearest .env, from the current folder upwards."""
+    d = os.path.abspath(start or os.getcwd())
+    while True:
+        if os.path.isfile(os.path.join(d, ".env")):
+            return os.path.join(d, ".env")
+        if os.path.dirname(d) == d:
+            return None
+        d = os.path.dirname(d)
+
+
+def load_dotenv(path: str | None = None) -> None:
+    """Fill ATAI_* from `path`, or the nearest .env upwards, once. Only what is absent is
+    filled: a variable already set, even to "" (the app's server does that), wins. A
+    quoted value loses its quotes: `"https://…"` is not a URL."""
+    global _LOADED
+    if _LOADED and path is None:
         return
-    for line in open(path):
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        value = value.strip()
-        # A quoted value would otherwise keep its quotes: `"https://…"` is not a URL.
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
-        os.environ.setdefault(key.strip(), value)
+    _LOADED = True
+    path = path or find_dotenv()
+    if path and os.path.exists(path):
+        for line in open(path):
+            m = re.match(r"\s*(ATAI_API_KEY|ATAI_API_ENDPOINT)\s*=\s*(.*)", line)
+            if m and m[1] not in os.environ:
+                os.environ[m[1]] = m[2].strip().strip("'\"")
+
+
+def api_root() -> str:
+    """The deployment root, whatever form ATAI_API_ENDPOINT takes (bare, /api or /vX.Y)."""
+    load_dotenv()
+    endpoint = os.environ.get("ATAI_API_ENDPOINT", "").strip().rstrip("/")
+    if not endpoint:
+        sys.exit("ATAI_API_ENDPOINT is not set (put it in .env)")
+    endpoint = re.sub(r"/api$", "", endpoint)
+    return re.sub(r"/v[0-9]+(\.[0-9]+)*$", "", endpoint)
 
 
 def api_base() -> str:
-    load_dotenv()
-    endpoint = os.environ.get("ATAI_API_ENDPOINT", "").rstrip("/")
-    if not endpoint:
-        sys.exit("ATAI_API_ENDPOINT is not set (put it in .env)")
-    return endpoint
-
-
-def files_root() -> str:
-    """Where the files API and run-output refs resolve.
-
-    An endpoint ending in /api serves files at `<endpoint>/files`; an older one
-    without it, at `<endpoint>/v0.5/files`.
-    """
-    endpoint = api_base()
-    return endpoint if endpoint.endswith("/api") else f"{endpoint}/v0.5"
+    """{root}/api: every surface lives under it."""
+    return f"{api_root()}/api"
 
 
 def require_key() -> str:
     load_dotenv()
-    key = os.environ.get("ATAI_API_KEY")
-    if not key:
+    key = os.environ.get("ATAI_API_KEY", "")
+    if not key or key.startswith("<"):
         sys.exit("ATAI_API_KEY is not set (put it in .env)")
     return key
+
+
+def client(check: bool = True) -> ArchetypeAI:
+    """The client for the current key and endpoint, tagged `agent_skills`; one per pair,
+    since the app's server can switch keys. With `check`, its first use checks the key
+    with one cheap request, so a wrong key, endpoint or deployment says so plainly."""
+    key, base = require_key(), api_base()
+    c = _CLIENTS.get((key, base))
+    if c is None:
+        c = ArchetypeAI(key, api_endpoint=base, client=CLIENT)
+        if check:
+            print(f"using {base} with key …{key[-4:]}", flush=True)
+            try:
+                c.agents.sessions.list(limit=1)
+            except ApiError as e:
+                sys.exit(f"{base}: {e}. The key is not accepted there (a wrong key, a key for "
+                         "another deployment, or an expired trial). Check .env.")
+        _CLIENTS[(key, base)] = c
+    return c
+
+
+def agents():
+    return client().agents
 
 
 def agents_base() -> str:
     return f"{api_base()}/agents"
 
 
-def request(method: str, url: str, body=None, raw: bool = False,
-            retries: int = 4, allow_status: bool = False, timeout: int = 120,
-            idempotent: bool | None = None):
-    """Call the API, retrying transient failures (network errors, 502/503/504).
+def sessions_url(session_id: str = "") -> str:
+    """Where a session lives, for printing."""
+    base = f"{agents_base()}/sessions"
+    return f"{base}/{session_id}" if session_id else base
 
-    Runs are polled for up to an hour, and a DNS hiccup should not kill the
-    client while the platform job carries on burning GPU unattended. Only calls
-    that are safe to repeat retry: GET, HEAD and DELETE, and POSTs marked
-    idempotent (cancel, stop). A create POST never retries: a repeat could make a
-    second object nothing records, such as a deployment holding a GPU. Any other
-    HTTP status is a real answer from the server.
 
-    allow_status=True returns (status, body) instead of exiting, which is what
-    discovery needs — a 404 is a finding, not a crash.
-    """
-    require_key()
-    if not (method in ("GET", "HEAD", "DELETE") if idempotent is None else idempotent):
-        retries = 0
-    data = json.dumps(body).encode() if body is not None else None
-    for attempt in range(retries + 1):
-        req = urllib.request.Request(url, data=data, method=method)
-        req.add_header("Authorization", f"Bearer {os.environ['ATAI_API_KEY']}")
-        if data is not None:
-            req.add_header("Content-Type", "application/json")
+def transient(e: Exception) -> bool:
+    """A failure worth trying again: no answer, or a 5xx; never a 4xx."""
+    if isinstance(e, (requests.ConnectionError, requests.Timeout)):
+        return True
+    if isinstance(e, ApiError):
+        status = getattr(e, "status_code", None)
+        return type(e).__name__ == "ApiConnectionError" or (status is not None and status >= 500)
+    return isinstance(e, ValueError)            # a client before 26.12.7.0 giving up on a 5xx
+
+
+def status_code(e: Exception) -> int | None:
+    """The HTTP status of a refusal: the client's status_code, or, before 26.12.7.0, read
+    from the platform's error code. None when there was no answer."""
+    if getattr(e, "status_code", None):
+        return e.status_code
+    codes = {x.get("code") for x in getattr(e, "errors", None) or [] if isinstance(x, dict)}
+    return 404 if "not_found" in codes else None
+
+
+def alive(get, obj_id: str) -> dict | None:
+    """The object, from e.g. agents().packages.get, or None if it is gone."""
+    try:
+        return get(obj_id)
+    except ApiError as e:
+        if status_code(e) == 404:
+            return None
+        raise
+
+
+def list_all(list_fn, **filters) -> list:
+    """Every item of a paginated list; the cursor is opaque and passed back as is."""
+    items, after = [], None
+    while True:
+        page = list_fn(limit=1000, after=after, **filters)
+        items += page.get("data", [])
+        if not page.get("has_more"):
+            return items
+        after = page["next_cursor"]
+
+
+def _wait_for(get, obj_id: str, status: str, waiting: str, timeout_s: int, every_s: int = 5,
+              exit: bool = True) -> dict:
+    """Poll while `waiting`; exit unless it then reaches `status` (exit=False: return it as
+    is). No answer or a 5xx is polled again; a refusal (4xx) is raised."""
+    t0 = time.time()
+    while True:
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                payload = resp.read()
-                # 202 is success when starting a run. Treating only 201 as
-                # success means reporting a failure while the agent runs.
-                if not allow_status and resp.status not in (200, 201, 202):
-                    sys.exit(f"{method} {url} unexpected status {resp.status}")
-                out = payload if raw else json.loads(payload or b"null")
-                return (resp.status, out) if allow_status else out
-        except urllib.error.HTTPError as e:
-            detail = e.read().decode(errors="replace")
-            if e.code in (502, 503, 504) and attempt < retries:
-                wait = 5 * (2 ** attempt)
-                print(f"  {method} {url}: HTTP {e.code}; retrying in {wait}s [{attempt + 1}/{retries}]")
-                time.sleep(wait)
-                continue
-            if allow_status:
-                return e.code, detail
-            sys.exit(f"{method} {url} failed ({e.code}): {detail}")
-        except (urllib.error.URLError, TimeoutError, ConnectionError,
-                http.client.HTTPException) as e:          # incl. a body cut off mid-transfer
-            if attempt == retries:
-                if allow_status:
-                    return 0, str(e)
-                sys.exit(f"{method} {url} failed after {retries + 1} attempts: {e}")
-            wait = 5 * (2 ** attempt)
-            print(f"  network error ({e}); retrying in {wait}s [{attempt + 1}/{retries}]")
-            time.sleep(wait)
-
-
-def guess_content_type(path: str) -> str:
-    """Infer the multipart Content-Type from the extension.
-
-    The files API enforces a MIME allowlist on what you DECLARE, not on the
-    bytes. An .mp4 sent as text/csv is rejected, and a file sent with no type is
-    rejected too, so this is not cosmetic. `text/plain` for the SOP is accepted.
-    """
-    ctype, _ = mimetypes.guess_type(path)
-    return ctype or "application/octet-stream"
+            obj = get(obj_id)
+            if obj["status"] != waiting:
+                if obj["status"] != status and exit:
+                    sys.exit(f"{obj_id} is {obj['status']}, not {status}: {obj.get('error')}")
+                return obj
+        except ERRORS as e:
+            if not transient(e):
+                raise
+            print(f"  {obj_id}: {str(e)[:200]}; polling again", flush=True)
+        if time.time() - t0 > timeout_s:
+            if not exit:
+                return get(obj_id)
+            sys.exit(f"{obj_id} still {waiting} after {timeout_s} s")
+        time.sleep(every_s)
 
 
 def run_suffix() -> str:
@@ -175,14 +220,22 @@ def run_suffix() -> str:
 
 
 def remote_bytes(file_id: str) -> bytes | None:
-    """The object currently stored under `file_id`, or None if absent."""
-    status, payload = request("GET", f"{files_root()}/files/download/{file_id}",
-                              raw=True, allow_status=True)
-    return payload if status == 200 and isinstance(payload, bytes) else None
+    """The object currently stored under `file_id`, or None if absent.
+
+    Sent with the client's headers rather than its download helper, which logs a
+    warning for every 404, and a fresh upload's name is never there yet."""
+    files = client().files.local
+    try:
+        r = requests.get(f"{api_base()}/files/download/{file_id}", headers=files.auth_headers,
+                         timeout=files.request_timeout_sec)
+    except requests.RequestException:
+        return None
+    return r.content if r.status_code == 200 else None
 
 
-def upload_file(path: str, rename: str | None = None, verify: bool = True) -> str:
-    """POST a file to the files API, streamed from disk. Returns the file_id.
+def upload_file(path: str, rename: str | None = None, verify: bool = True,
+                retries: int = 3) -> str:
+    """Upload a file, under `rename` if given. Returns the file_id.
 
     IDEMPOTENT: if an object with the same name and the same bytes is already on
     the platform, this SKIPS the upload. That is not an optimisation — it prevents
@@ -201,10 +254,10 @@ def upload_file(path: str, rename: str | None = None, verify: bool = True) -> st
     concurrent runs over the same inputs safe. When the bytes genuinely differ the
     upload must happen, so that case warns instead.
 
-    The body is streamed rather than buffered: preamble + file handle +
-    epilogue with an explicit Content-Length. These clips are only ~8 MB, but
-    reading a video into a bytes literal doubles its resident size and there is
-    no reason to.
+    The client uploads a file under its own basename, so a renamed upload is handed
+    a link with the new name. It declares the type from the extension (.mp4 ->
+    video/mp4, .txt -> text/plain): the files API checks the declared type, not the
+    bytes. An upload that got no answer or a 5xx is sent again: same name, same bytes.
 
     NOTE the returned `file_id` is the BASENAME, not the `fil_...` uid also in
     the response. It is the basename that `connectors.source[].id` wants, and
@@ -230,28 +283,19 @@ def upload_file(path: str, rename: str | None = None, verify: bool = True) -> st
             print(f"  WARNING: {filename} exists with DIFFERENT bytes. Replacing "
                   f"it breaks any run already referencing it — those fail with "
                   f"'S3 object not found' minutes later.")
-    boundary = uuid.uuid4().hex
-    preamble = b"".join([
-        f"--{boundary}\r\n".encode(),
-        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'.encode(),
-        f"Content-Type: {guess_content_type(path)}\r\n\r\n".encode(),
-    ])
-    epilogue = f"\r\n--{boundary}--\r\n".encode()
-    size = os.path.getsize(path)
-
-    with open(path, "rb") as fh:
-        body = _ChainedReader([preamble, fh, epilogue])
-        req = urllib.request.Request(f"{files_root()}/files", data=body,
-                                     method="POST")
-        req.add_header("Authorization", f"Bearer {os.environ['ATAI_API_KEY']}")
-        req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
-        req.add_header("Content-Length", str(len(preamble) + size + len(epilogue)))
-        try:
-            with urllib.request.urlopen(req, timeout=900) as resp:
-                out = json.loads(resp.read())
-        except urllib.error.HTTPError as e:
-            sys.exit(f"upload of {path} failed ({e.code}): "
-                     f"{e.read().decode(errors='replace')}")
+    with tempfile.TemporaryDirectory() as d:
+        link = os.path.join(d, filename)
+        os.symlink(os.path.abspath(path), link)
+        for attempt in range(retries + 1):
+            try:
+                out = client().files.local.upload(link)
+                break
+            except ERRORS as e:
+                if not transient(e) or attempt == retries:
+                    sys.exit(f"upload of {path} failed: {e}")
+                wait = 5 * (2 ** attempt)
+                print(f"  upload: {str(e)[:200]}; retrying in {wait}s [{attempt + 1}/{retries}]")
+                time.sleep(wait)
     # A 2xx is not enough. The response carries its own `is_valid` flag, and an
     # upload that reports valid=false here — or returns no file_id — would
     # otherwise be discovered ~13 minutes later, inside the run, as
@@ -264,26 +308,22 @@ def upload_file(path: str, rename: str | None = None, verify: bool = True) -> st
                  f"  Nothing downstream will work — the run would fail with "
                  f"'S3 object not found' about 13 minutes in.")
     file_id = out["file_id"]
-    if verify:
-        # `is_valid: true` and a file_id are NOT sufficient. Twice on this dataset
-        # an upload reported success and the S3 object was simply absent — once a
-        # video, once the SOP text — each discovered only inside a run, ~13 min
-        # later, as `S3 object not found`. Fetching the file back is the only
-        # check that actually confirms it landed, and it costs one request.
-        status, _ = request("GET", f"{files_root()}/files/download/{file_id}",
-                            raw=True, allow_status=True)
-        if status != 200:
-            sys.exit(f"upload of {path} reported success but the object is not "
-                     f"retrievable (GET /files/download/{file_id} -> "
-                     f"{status}).\n"
-                     f"  This has happened twice here; re-uploading has fixed it. "
-                     f"Retry rather than starting a run, which would fail ~13 min "
-                     f"in with 'S3 object not found'.")
+    # `is_valid: true` and a file_id are NOT sufficient. Twice on this dataset an
+    # upload reported success and the S3 object was simply absent — once a video,
+    # once the SOP text — each discovered only inside a run, ~13 min later, as
+    # `S3 object not found`. Fetching the file back is the only check that
+    # actually confirms it landed, and it costs one request.
+    if verify and remote_bytes(file_id) is None:
+        sys.exit(f"upload of {path} reported success but the object is not "
+                 f"retrievable (GET /files/download/{file_id}).\n"
+                 f"  This has happened twice here; re-uploading has fixed it. "
+                 f"Retry rather than starting a run, which would fail ~13 min "
+                 f"in with 'S3 object not found'.")
     return file_id
 
 
 def upload_text(text: str, name: str, verify: bool = True) -> str:
-    """Write `text` to a temp .txt and upload it. Returns the file_id.
+    """Write `text` to data/<name> and upload it. Returns the file_id.
 
     This is the SOP path. The blueprint's PrepareSOPNode "accumulates the SOP
     step lines into a single prepared-instruction string", so the file is
@@ -296,38 +336,15 @@ def upload_text(text: str, name: str, verify: bool = True) -> str:
     return upload_file(path, verify=verify)
 
 
-class _ChainedReader:
-    """A read()-able that concatenates bytes chunks and file objects in order."""
-
-    def __init__(self, parts):
-        self._parts = list(parts)
-
-    def read(self, amt: int = -1) -> bytes:
-        out = b""
-        while self._parts and (amt < 0 or len(out) < amt):
-            want = -1 if amt < 0 else amt - len(out)
-            head = self._parts[0]
-            chunk = head[:want] if isinstance(head, (bytes, bytearray)) else head.read(want)
-            if isinstance(head, (bytes, bytearray)):
-                self._parts[0] = head[len(chunk):]
-                if not self._parts[0]:
-                    self._parts.pop(0)
-            elif not chunk:
-                self._parts.pop(0)
-            out += chunk
-        return out
-
-
-def get_blueprint(key: str) -> dict:
-    """Fetch a blueprint, exiting with guidance if it is not in the org."""
-    status, payload = request("GET", f"{agents_base()}/blueprints/{key}",
-                              allow_status=True)
-    if status == 404:
-        sys.exit(f"blueprint '{key}' is not visible to this API key — list what "
-                 f"is with GET {agents_base()}/blueprints")
-    if status != 200:
-        sys.exit(f"GET blueprints/{key} failed ({status}): {payload}")
-    return payload
+def get_blueprint(reference: str) -> dict:
+    """Fetch a blueprint by key or `blp_` id, exiting with guidance if it is not visible."""
+    try:
+        return agents().blueprints.get(reference)
+    except ApiError as e:
+        if status_code(e) == 404:
+            sys.exit(f"blueprint '{reference}' is not visible to this API key — list what "
+                     f"is with GET {agents_base()}/blueprints")
+        sys.exit(f"GET blueprints/{reference} failed: {e}")
 
 
 def inert_values(doc: dict, values: dict) -> list[str]:
@@ -546,101 +563,48 @@ def check_token_budget(max_frames: int, max_new_tokens: int,
             f"'exceeds max_seq_len=<N>' — and <N> is worth reporting.")
 
 
-def packages_url(package_id: str = "") -> str:
-    """A package pins one blueprint and the models it resolves to. It carries no
-    values: it runs its blueprint exactly as stored, so max_frames, size and
-    max_new_tokens are set on the blueprint copy it is built from."""
-    base = f"{agents_base()}/packages"
-    return f"{base}/{package_id}" if package_id else base
 
-
-def deployments_url(deployment_id: str = "") -> str:
-    base = f"{agents_base()}/deployments"
-    return f"{base}/{deployment_id}" if deployment_id else base
-
-
-def sessions_url(session_id: str = "") -> str:
-    base = f"{agents_base()}/sessions"
-    return f"{base}/{session_id}" if session_id else base
-
-
-def _wait_for(url: str, status: str, waiting: str, timeout_s: int, every_s: int = 5,
-              exit: bool = True) -> dict:
-    """Poll while `waiting`; exit unless it then reaches `status` (exit=False: return it as is)."""
-    obj = request("GET", url)
-    t0 = time.time()
-    while obj["status"] == waiting:
-        if time.time() - t0 > timeout_s:
-            if not exit:
-                return obj
-            sys.exit(f"{obj['id']} still {waiting} after {timeout_s} s")
-        time.sleep(every_s)
-        obj = request("GET", url)
-    if obj["status"] != status and exit:
-        sys.exit(f"{obj['id']} is {obj['status']}, not {status}: {obj.get('error')}")
-    return obj
+def find_copy(project_id: str, key: str) -> dict | None:
+    """The project's copy under `key`, if there is one."""
+    found = [b for b in agents().blueprints.list(project_id=project_id, key=key).get("data") or []
+             if b.get("blueprint_key") == key]
+    return found[0] if found else None
 
 
 def copy_blueprint(source: str, project_id: str, key: str, values: dict,
                    name: str | None = None) -> dict:
-    """POST /agents/blueprints/{source}/copy with `values` set in the copy.
+    """A copy of `source` in `project_id`, under `key`, with `values` set in it.
 
-    A copy takes `overrides.values`, each of which must be one the blueprint
-    declares (an undeclared key is a 400). `tva` fits nothing, so any of its
-    values may be overridden. The copy lands in `project_id` under `key`; a key
-    already in use there is a 409.
-    """
-    body = {"project_id": project_id, "blueprint_key": key,
-            "overrides": {"values": values}}
-    if name:
-        body["name"] = name
-    return request("POST", f"{agents_base()}/blueprints/{source}/copy", body=body)
-
-
-def create_package(blueprint_id: str, name: str) -> dict:
-    """Package one blueprint for the platform; it starts `building`.
-
-    Record its id before package_ready(), so a build that fails or is
-    interrupted can still be deleted."""
-    return request("POST", packages_url(), body={
-        "blueprint_ids": [blueprint_id], "target": {"kind": "platform"}, "name": name[:128]})
-
-
-def package_ready(package_id: str, timeout_s: int = 900) -> dict:
-    return _wait_for(packages_url(package_id), "ready", "building", timeout_s)
+    Each value must be one the blueprint declares (an undeclared key is a 400). `tva`
+    fits nothing, so any of its values may be overridden. A key already in use in the
+    project is a 409."""
+    return agents().blueprints.copy(source, project_id=project_id, blueprint_key=key, name=name,
+                                    overrides={"values": values})
 
 
 def ready_package(rec: dict, blueprint_id: str, name: str, save, log=print) -> dict:
     """rec["package"] once ready, created (and saved) first if there is none. A failed
-    package never becomes ready, so it is deleted and built again, once."""
+    package never becomes ready, so it is deleted and built again, once. A package pins
+    one blueprint and the models it resolves to. It carries no values: it runs its
+    blueprint exactly as stored, so max_frames, size and max_new_tokens are set on the
+    blueprint copy it is built from."""
+    packages = agents().packages
     for attempt in range(2):
         if not rec.get("package"):
-            rec["package"] = create_package(blueprint_id, name)["id"]
+            rec["package"] = packages.create(blueprint_id, name=name[:128])["id"]
             for kind in ("batch", "serving"):
                 rec.pop(kind, None)
             save()
             log(f"package {rec['package']} building (models resolved once) ...")
-        pkg = _wait_for(packages_url(rec["package"]), "ready", "building", 900, exit=False)
+        pkg = _wait_for(packages.get, rec["package"], "ready", "building", 900, exit=False)
         if pkg["status"] == "ready":
             return pkg
         if pkg["status"] != "failed" or attempt:
             sys.exit(f"{rec['package']} is {pkg['status']}, not ready: {pkg.get('error')}")
         log(f"{rec['package']} failed ({pkg.get('error')}): deleting it and building a new one")
-        request("DELETE", packages_url(rec["package"]), raw=True, allow_status=True)
+        end("packages", rec["package"])
         rec.pop("package")
         save()
-
-
-def list_all(url: str) -> list:
-    """Every item of a paginated list; the cursor is opaque and passed back as is."""
-    items, after = [], ""
-    sep = "&" if "?" in url else "?"
-    while True:
-        page = request("GET", f"{url}{sep}limit=1000{after}")
-        items += page.get("data", [])
-        if not page.get("has_more"):
-            return items
-        after = f"&after={page['next_cursor']}"
 
 
 def deploy(package_id: str, kind: str) -> dict:
@@ -648,34 +612,42 @@ def deploy(package_id: str, kind: str) -> dict:
 
     A batch deployment is ready at once; a serving one is placed on a GPU worker
     first. Record its id before deployment_ready()."""
-    return request("POST", deployments_url(), body={"package_id": package_id, "kind": kind})
+    return agents().deployments.create(package_id, kind=kind)
 
 
 def deployment_ready(deployment_id: str, timeout_s: int = 900) -> dict:
-    return _wait_for(deployments_url(deployment_id), "ready", "deploying", timeout_s)
+    return _wait_for(agents().deployments.get, deployment_id, "ready", "deploying", timeout_s,
+                     every_s=10)
 
 
 def open_session(deployment_id: str, video_file_id: str | None = None,
                  sop_file_id: str | None = None) -> dict:
     """A batch session over one video AND its SOP, or a serving session with neither.
 
-    Both inputs go in the same `connectors.source` list, and MultiModalSource routes them by `format`: `mp4` reaches
-    `source.video`, `txt` reaches `source.text`. The order does not matter. Omit
-    the text input and the session still starts, then the prompt generator waits
-    on an instruction that never arrives.
+    Both inputs go in the same `connectors.source` list, and MultiModalSource routes them
+    by `format`: `mp4` reaches `source.video`, `txt` reaches `source.text`. The order does
+    not matter. Omit the text input and the session still starts, then the prompt
+    generator waits on an instruction that never arrives.
     """
-    body = {"deployment_id": deployment_id}
+    source = None
     if video_file_id:
-        body["connectors"] = {"source": [
-            {"type": "file", "id": video_file_id, "format": "mp4"},
-            {"type": "file", "id": sop_file_id, "format": "txt"},
-        ]}
-    return request("POST", sessions_url(), body=body)
+        source = [{"type": "file", "id": video_file_id, "format": "mp4"},
+                  {"type": "file", "id": sop_file_id, "format": "txt"}]
+    return agents().sessions.create(deployment_id, source=source)
 
 
 def wait_running(session_id: str, timeout_s: int = 1800) -> dict:
     """A serving session takes queries once it is `running`."""
-    return _wait_for(sessions_url(session_id), "running", "pending", timeout_s, every_s=10)
+    return _wait_for(agents().sessions.get, session_id, "running", "pending", timeout_s,
+                     every_s=10)
+
+
+def events(session_id: str) -> list:
+    """The session's latest events, newest first; none when they could not be read."""
+    try:
+        return agents().sessions.get_events(session_id, limit=100).get("data") or []
+    except ERRORS:
+        return []
 
 
 def local_time(stamp) -> str:
@@ -695,15 +667,22 @@ def poll_session(session_id: str, timeout_s: int = 3600, interval_s: int = 20,
 
     A session has no /logs, only /events: what the platform records about the
     session (opened, dispatched, failed with a reason), not the parser's warning
-    that generation ended inside the reasoning block. A run that hit it still ends `completed`, with `results: []` in its output: count
-    the verdicts (see empty_output()).
+    that generation ended inside the reasoning block. A run that hit it still ends
+    `completed`, with `results: []` in its output: count the verdicts (see
+    empty_output()).
     """
     seen: set[str] = set()
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        ses = request("GET", sessions_url(session_id))
-        events = request("GET", f"{sessions_url(session_id)}/events?limit=100").get("data", [])
-        for ev in reversed(events):                    # newest first
+        try:
+            ses = agents().sessions.get(session_id)
+        except ERRORS as e:
+            if not transient(e):
+                raise
+            print(f"  {session_id}: {str(e)[:200]}; polling again")
+            time.sleep(interval_s)
+            continue
+        for ev in reversed(events(session_id)):          # newest first
             marker = f"{ev.get('created_at')}|{ev.get('message')}"
             if marker in seen:
                 continue
@@ -730,10 +709,27 @@ def empty_output(payload: bytes | None) -> bool:
     return bool(recs) and not any(r.get("results") for r in recs)
 
 
+
+def fetch_ref(ref: str) -> bytes:
+    """Download a /results ref.
+
+    An absolute ref is presigned and must NOT get the bearer header. A session's
+    relative ref is a root path, `/api/files/<id>/content`, not one under the
+    endpoint, and needs the token: the client's download helper sends it."""
+    if ref.startswith("http"):
+        r = requests.get(ref, timeout=300)
+        r.raise_for_status()
+        return r.content
+    url = f"{api_root()}{ref}" if ref.startswith("/api/") else f"{api_base()}{ref}"
+    r = client().files.local.requests_download(url)
+    if r.status_code != 200:                    # clients before 26.12.7.0 return the refusal
+        sys.exit(f"download of {ref} failed ({r.status_code})")
+    return r.content
+
+
 def fetch_results(session_id: str, out_path: str) -> bytes | None:
     """Fetch the session's /results and save the first output. Returns the bytes."""
-    results = request("GET", f"{sessions_url(session_id)}/results")
-    items = results.get("data") or []
+    items = agents().sessions.get_results(session_id).get("data") or []
     if not items:
         print("  no results (a failed session leaves none)")
         return None
@@ -745,20 +741,10 @@ def fetch_results(session_id: str, out_path: str) -> bytes | None:
               f"first. With json/per-request each request gets its own numbered "
               f"file.")
     inner = items[-1].get("data") or {}           # newest first: the last is the first written
-    ref = inner.get("ref")
-    if not ref:
+    if not inner.get("ref"):
         print("  results carried no download ref")
         return None
-    # An absolute ref is presigned and must NOT get the bearer header. A session's
-    # relative ref is a root path, `/api/files/<id>/content`, not one under the
-    # endpoint, and needs the token.
-    if ref.startswith("http"):
-        with urllib.request.urlopen(ref, timeout=300) as resp:
-            payload = resp.read()
-    else:
-        endpoint = api_base()
-        root = endpoint.removesuffix("/api") if ref.startswith("/api/") else files_root()
-        payload = request("GET", f"{root}{ref}", raw=True)
+    payload = fetch_ref(inner["ref"])
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     open(out_path, "wb").write(payload)
     return payload
@@ -766,21 +752,39 @@ def fetch_results(session_id: str, out_path: str) -> bytes | None:
 
 def cancel_session(session_id: str) -> None:
     """POST /cancel. Do NOT send DELETE expecting a no-op — it removes the session."""
-    request("POST", f"{sessions_url(session_id)}/cancel", body={}, allow_status=True, idempotent=True)
+    try:
+        agents().sessions.cancel(session_id)
+    except ERRORS as e:
+        print(f"  cancel {session_id}: {str(e)[:200]}")
+
+
+def end(kind: str, obj_id: str) -> str | None:
+    """Cancel a session still going, or stop a deployment still up, then delete it; a
+    package is deleted as it is. None once it is gone (a 404 counts), else why not."""
+    api = getattr(agents(), kind)
+    try:
+        obj = alive(api.get, obj_id)
+        if obj is None:
+            return None
+        if kind == "sessions" and obj.get("status") not in TERMINAL:
+            api.cancel(obj_id)
+        if kind == "deployments" and obj.get("status") not in ("stopped", "failed"):
+            api.stop(obj_id)
+        api.delete(obj_id)
+        return None
+    except ERRORS as e:
+        return None if status_code(e) == 404 else str(e)[:200]
 
 
 def end_session(session_id: str) -> None:
     """Cancel a session that is still going, then delete it."""
-    status, ses = request("GET", sessions_url(session_id), allow_status=True)
-    if status == 200 and ses.get("status") not in TERMINAL:
-        cancel_session(session_id)
-    request("DELETE", sessions_url(session_id), raw=True, allow_status=True)
+    why = end("sessions", session_id)
+    if why:
+        print(f"  {session_id}: {why}")
 
 
 def end_deployment(deployment_id: str) -> None:
     """Stop a deployment that is still up, then delete it."""
-    status, dpl = request("GET", deployments_url(deployment_id), allow_status=True)
-    if status == 200 and dpl.get("status") not in ("stopped", "failed"):
-        request("POST", f"{deployments_url(deployment_id)}/stop", body={}, allow_status=True,
-                idempotent=True)
-    request("DELETE", deployments_url(deployment_id), raw=True, allow_status=True)
+    why = end("deployments", deployment_id)
+    if why:
+        print(f"  {deployment_id}: {why}")
