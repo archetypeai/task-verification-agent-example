@@ -227,14 +227,12 @@ def main() -> None:
                     help=f"the blueprint to copy into the project, by id or key "
                          f"(default: {BLUEPRINT_DEFAULT})")
     ap.add_argument("--max-frames", type=int, default=64)
-    ap.add_argument("--size", type=int, default=224,
-                    help="each frame is resized to size x size (blueprint default "
-                         "224). Raising it recovers spatial detail — a ~10 mm "
-                         "o-ring is a handful of pixels at 224 — but visual tokens "
-                         "grow as (size/32)^2 PER temporal step and share the 8192 "
-                         "context, so more size forces fewer frames. Source "
-                         "resolution (null) is unreachable: 1080p costs ~3600 "
-                         "tokens per step.")
+    ap.add_argument("--size", type=int, default=448,
+                    help="each frame is resized to size x size (default: 448; the "
+                         "blueprint's own default is 224). At 224 a ~10 mm o-ring is "
+                         "a handful of pixels and TVA missed it skipped on 6 of 6 "
+                         "clips; at 448 it caught 5 of 6. Visual tokens grow as "
+                         "(size/32)^2 per temporal step.")
     ap.add_argument("--max-new-tokens", type=int, default=None,
                     help=f"output budget (default {api.DEFAULT_MAX_NEW_TOKENS}). "
                          "BIGGER IS NOT BETTER: the failure mode is repetition, and "
@@ -286,7 +284,7 @@ def main() -> None:
                          "expire, so nothing needs re-running. Safe to repeat.")
     ap.add_argument("--setting", metavar="KEY",
                     help="with --collect, restrict to one setting's sessions "
-                         "(e.g. tva-f64-s224-t5760).")
+                         "(e.g. tva-f64-s448-t5760).")
     ap.add_argument("--cancel-all", action="store_true",
                     help="cancel every recorded session still going, and stop. The "
                          "escape hatch after --submit-all, since an abandoned run "

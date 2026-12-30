@@ -26,7 +26,7 @@ twelve clips cost one load plus twelve answers instead of twelve loads.
 Limits:
   - the video goes inline (`"file_ids": ["base64:<mp4>"]`) and the whole body is
     capped at 2 MiB, so every clip is re-encoded to fit, into data/clips-serving/.
-    TVA samples 64 frames at 224 px, so 640x480 at CRF 28 loses little, but the
+    TVA samples 64 frames at 448 px, so 640x480 at CRF 28 loses little, but the
     bytes differ from batch's and verdicts can too
   - each query has a 58 s budget; a 504 is retried
   - a serving session with no query for 30 minutes is closed (the deployment's
@@ -303,7 +303,7 @@ def main() -> None:
     ap.add_argument("--repeat", type=int, default=1, help="queries per clip, to check determinism")
     ap.add_argument("--max-frames", type=int, default=64)
     ap.add_argument("--max-new-tokens", type=int, default=api.DEFAULT_MAX_NEW_TOKENS)
-    ap.add_argument("--size", type=int, default=224)
+    ap.add_argument("--size", type=int, default=448)
     ap.add_argument("--blueprint", default="tva", help="the blueprint to copy (default: tva)")
     ap.add_argument("--session", metavar="ID", help="query this running serving session; no new load")
     ap.add_argument("--keep", action="store_true",

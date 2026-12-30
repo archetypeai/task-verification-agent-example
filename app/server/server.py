@@ -49,7 +49,7 @@ APP_ENV = os.path.join(APP_DIR, ".env")
 UPLOADS = os.path.join(APP_DIR, "uploads")
 RUNS = os.path.join(APP_DIR, "runs")
 DEFAULT_ENDPOINT = "https://platform.u1.archetypeai.app/api"
-DEFAULT_VALUES = {"max_frames": 64, "size": 224, "max_new_tokens": api.DEFAULT_MAX_NEW_TOKENS}
+DEFAULT_VALUES = {"max_frames": 64, "size": 448, "max_new_tokens": api.DEFAULT_MAX_NEW_TOKENS}
 
 project.PROJECT = "TVA App"
 

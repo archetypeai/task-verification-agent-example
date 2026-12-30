@@ -22,7 +22,7 @@ fi
 echo "$SHA256  gel-electrophoresis.webm" | shasum -a 256 -c -
 
 # The app accepts the .webm as is. The mp4 is for the CLI scripts and for players
-# that don't do VP8; 1280x720 is more than TVA uses (every frame becomes 224x224).
+# that don't do VP8; 1280x720 is more than TVA uses (every frame becomes 448x448).
 if [ ! -f gel-electrophoresis.mp4 ] && command -v ffmpeg >/dev/null; then
 	echo "converting to mp4"
 	ffmpeg -v error -i gel-electrophoresis.webm -c:v libx264 -crf 23 -preset fast \

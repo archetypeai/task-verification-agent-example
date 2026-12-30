@@ -4,7 +4,7 @@ Every script that runs TVA goes through agent(). For one setting — max_frames,
 size, max_new_tokens — it finds or makes, in order:
 
     project  "TVA o-ring"            one per org, found by name
-    copy     tva-f64-s224-t5760      `tva` with this setting's values set on it
+    copy     tva-f64-s448-t5760      `tva` with this setting's values set on it
     package  of that copy            its models resolved once
     deployment, batch or serving     of that package
 
@@ -80,7 +80,7 @@ def save_state(state: dict) -> None:
 
 
 def setting_key(values: dict, source: str = "tva") -> str:
-    """`tva-f64-s224-t5760`: the copy's key, and the setting's name everywhere.
+    """`tva-f64-s448-t5760`: the copy's key, and the setting's name everywhere.
 
     A copy of anything but the `tva` key is prefixed with the source's last six
     characters, so two sources at one setting never share a key."""

@@ -21,46 +21,35 @@ fit. You write the SOP, set three values, and run it on a video.
 ## Verified on production
 
 Run against `https://platform.u1.archetypeai.app/api` on the official python client, all
-12 clips, the same SOP and values. Both columns are the runs of 2026-12-09. Batch was run
-again on 2026-12-28 and returned the same verdict on every step; serving was not, because
-no deployment could get a GPU that morning:
+12 clips, the same SOP, 64 frames per clip. **This example resizes frames to 448 × 448.**
+The platform's `tva` defaults to 224, which misses the skipped o-ring:
 
-| | Batch (`sweep.py`) | Serving (`sweep_serve.py`) |
-|---|---|---|
-| steps judged correctly | **27 / 36** | **28 / 36** |
-| skipped wrench (step 3) caught | **4 of 4** | **4 of 4** |
-| skipped o-ring (step 1) caught | **0 of 6** | **1 of 6** |
-| correct steps rejected | 3 of 26 | 3 of 26 |
-| time | ~10 min per clip; 69 min for all 12 submitted at once | 813 s for the deployment to start, then ~3 s per clip; 850 s in all |
-| outputs | [`reference/batch/`](reference/batch) | [`reference/serving/`](reference/serving) |
+| | **Batch, 448** (this example) | Batch, 224 | Serving, 224 |
+|---|---|---|---|
+| run on | 2026-12-30 | 2026-12-09, same verdicts 12-28 and 12-30 | 2026-12-09 |
+| steps judged correctly | **34 / 36** | 27 / 36 | 28 / 36 |
+| skipped o-ring (step 1) caught | **5 of 6** | 0 of 6 | 1 of 6 |
+| skipped wrench (step 3) caught | **4 of 4** | 4 of 4 | 4 of 4 |
+| correct steps rejected | **1 of 26** | 3 of 26 | 3 of 26 |
+| outputs | [`reference/batch/`](reference/batch) | [`reference/batch-224/`](reference/batch-224) | [`reference/serving/`](reference/serving) |
 
-`reference/batch/` holds the 2026-12-28 outputs. **`reference/serving/` still holds those
-of 2026-11-12**, so its verdicts differ from the serving column on 3 clips.
+**Serving is not yet measured at 448:** since 2026-12-28, serving deployments of `tva` have
+failed on production for lack of capacity. `reference/serving/` still holds the outputs of
+2026-11-12, so its verdicts differ from the serving column on 3 clips.
 
-Batch and serving agree on 33 of the 36 steps. On 2026-12-09, the code this replaced
-(plain HTTP, standard library only) asked the same serving session about all 12 clips
-and got answers identical to the client's, and a copy of `tva` made that day returned
-the same answers as one made on 2026-11-12.
+A batch clip takes about 10 minutes. Serving took 813 s to start, then ~3 s per clip (at 224).
 
-**`tva` was republished on 2026-12-02**, and its answers moved. Against the outputs
-committed before (batch 2026-10-26, serving 2026-11-12), 3 of 12 clips changed verdicts
-in each mode. Batch: 28/36 before, 27/36 now; the one o-ring skip it caught
-(`1_fail_2_pass_3_pass_A`) now passes. Serving: 28/36 both times; it now catches that
-o-ring skip on `1_fail_2_pass_3_fail_A` and rejects one more correct step. Reasons and
-frame ranges moved slightly on clips whose verdicts did not. A copy does not freeze its
-answers: rerun before trusting a number here.
-
-Every clip, every step. ✗ marks a wrong verdict; where batch and serving differ, the
-cell shows `batch / serving`:
+Every clip, every step, in batch. ✗ marks a wrong verdict; where the sizes differ, the
+cell shows `448 / 224`:
 
 | Clip | Step 1 (o-ring) | Step 2 (thread) | Step 3 (wrench) | TVA step 1 | TVA step 2 | TVA step 3 |
 |---|---|---|---|---|---|---|
-| `1_fail_2_pass_3_fail_A` | **skipped** | done | **skipped** | PASSED ✗ / MISSING | PASSED | MISSING |
-| `1_fail_2_pass_3_pass_A` | **skipped** | done | done | PASSED ✗ | PASSED | PASSED |
+| `1_fail_2_pass_3_fail_A` | **skipped** | done | **skipped** | MISSING / PASSED ✗ | PASSED | MISSING |
+| `1_fail_2_pass_3_pass_A` | **skipped** | done | done | MISSING / PASSED ✗ | PASSED | PASSED |
 | `1_fail_2_pass_3_pass_B` | **skipped** | done | done | PASSED ✗ | PASSED | PASSED |
-| `1_fail_2_pass_3_pass_C` | **skipped** | done | done | PASSED ✗ | PASSED | PASSED |
-| `1_fail_2_pass_3_pass_E` | **skipped** | done | done | PASSED ✗ | PASSED | FAILED ✗ / MISSING ✗ |
-| `1_fail_2_pass_3_pass_F` | **skipped** | done | done | PASSED ✗ | PASSED | MISSING ✗ / FAILED ✗ |
+| `1_fail_2_pass_3_pass_C` | **skipped** | done | done | MISSING / PASSED ✗ | PASSED | PASSED |
+| `1_fail_2_pass_3_pass_E` | **skipped** | done | done | MISSING / PASSED ✗ | PASSED | PASSED / FAILED ✗ |
+| `1_fail_2_pass_3_pass_F` | **skipped** | done | done | MISSING / PASSED ✗ | PASSED | PASSED / MISSING ✗ |
 | `1_pass_2_pass_3_fail_A` | done | done | **skipped** | PASSED | PASSED | MISSING |
 | `1_pass_2_pass_3_fail_B` | done | done | **skipped** | PASSED | PASSED | MISSING |
 | `1_pass_2_pass_3_fail_C` | done | done | **skipped** | PASSED | PASSED | MISSING |
@@ -71,17 +60,23 @@ cell shows `batch / serving`:
 Step 2 is done in every clip, so its 12 of 12 says nothing about whether TVA would
 catch it skipped.
 
-**What this means in practice:** TVA reliably catches a skipped step that leaves
-something visibly absent: the wrench never enters the frame. It mostly **misses a
-skipped step whose parts are on screen anyway**: the o-ring sits on the bench in every
-take, and TVA passes the step, often with a confident `reason` describing an o-ring
-being fitted that never was. So a `PASSED` verdict on a step like that needs a human
-check, and the `reason` text is not evidence that the step happened.
+**Answers can move.** `tva` was republished on 2026-12-02, and 3 of 12 clips changed
+verdicts in each mode at 224. A copy does not freeze its answers: rerun before trusting a
+number here.
+
+**What this means in practice:** TVA catches a skipped step that leaves something visibly
+absent, like the wrench. A skipped step whose parts are on screen anyway is harder: the
+o-ring sits on the bench in every take. At 448 TVA caught five of six; at 224 it passed
+them all, often with a confident `reason` describing an o-ring being fitted that never was.
+One such false pass remains at 448, so a `PASSED` verdict on a step like that still needs a
+human check, and the `reason` text is not evidence that the step happened. Twelve takes of
+one task is a small test: check the setting on your own clips.
 
 Score the committed outputs yourself, offline:
 
 ```sh
 python3 evaluate.py reference/batch/*.json
+python3 evaluate.py reference/batch-224/*.json
 python3 evaluate.py reference/serving/*.json
 ```
 
@@ -136,7 +131,7 @@ several at once. The trade-off: a wrong value costs all twelve runs, not one, so
 |---|---|---|
 | 1. Upload | `POST /files`, twice | The video (`video/mp4`) and the SOP (`text/plain`), under unique names: `file_id` is the filename, shared across your organization, so reusing a name replaces the file under any run still reading it. |
 | 2. Project | `POST /projects` | `TVA o-ring`, found by name after the first run. |
-| 3. Copy of `tva` | `POST /agents/blueprints/tva/copy` | With `max_frames`, `size` and `max_new_tokens` as `overrides.values`. One copy per setting, keyed `tva-f64-s224-t5760`. |
+| 3. Copy of `tva` | `POST /agents/blueprints/tva/copy` | With `max_frames`, `size` and `max_new_tokens` as `overrides.values`. One copy per setting, keyed `tva-f64-s448-t5760`. |
 | 4. Package | `POST /agents/packages` | Poll until `ready`. |
 | 5. Deployment | `POST /agents/deployments` | `kind: batch`; ready at once. |
 | 6. Session | `POST /agents/sessions` | One per clip. `connectors.source` names **both** files: `{"type": "file", "id": <video file_id>, "format": "mp4"}` and the same for the SOP with `"format": "txt"`. The platform routes them by `format`. |
@@ -157,11 +152,11 @@ your influence on the model.
 - **`Step N:` prefixes** tie each verdict to a numbered step. On a clip with two
   skipped steps, the same SOP without them returned no verdicts at all.
 - **Name what distinguishes the parts** ("the blue cap", "the black manifold"): every
-  frame is shrunk to 224×224 before the model sees it.
+  frame is shrunk to 448×448 before the model sees it.
 - **Describe behaviour, not numbers.** Nothing in a short video can show "12 Nm", so
   the SOP says "tighten to the specified torque".
 
-Rewording the SOP did not fix the o-ring blind spot: eight variants, including ones
+At 224, rewording the SOP did not make TVA catch the skipped o-ring: eight variants, including ones
 that name the o-ring's colour and where it comes from, gave the same verdicts on the
 hardest clips.
 
@@ -170,7 +165,7 @@ hardest clips.
 | Value | This example sends | Why |
 |---|---|---|
 | `max_frames` | 64 | Frames sampled evenly across the clip. Prod accepts 1–64. |
-| `size` | 224 | Each frame is resized to `size × size`. A larger size uses more of the context per frame; 448 (with 32 frames to fit) returned no verdicts. |
+| `size` | 448 | Each frame is resized to `size × size`. The blueprint default is 224, where the skipped o-ring went unnoticed (see [the results](#verified-on-production)). A larger size uses more of the context per frame; 64 frames at 448 fit. An older `tva` returned no verdicts at 448. |
 | `max_new_tokens` | 5760 | The model reasons before it answers, out of the same budget, and its failure mode is **repetition**: given more room it repeats itself, and can run out mid-reasoning with nothing to show. On a clip with two skipped steps, 8192 returned no verdicts where 5760 returned correct ones. The blueprint default is 8192. |
 
 The values go on the copy, so every run of it uses the same ones.
